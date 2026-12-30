@@ -178,3 +178,22 @@ func TestSchemaUpgradesExistingTable(t *testing.T) {
 		t.Errorf("status %d, body %q", resp.StatusCode, body)
 	}
 }
+
+func TestMessageIsServedAsPlainText(t *testing.T) {
+	srv := newTestServer(t)
+	const msg = "<script>alert(1)</script> سلام"
+	resp, body := post(t, srv.URL+"/"+create(t, srv, msg)+".txt", pass(testPassword))
+	if body != msg {
+		t.Errorf("body %q", body)
+	}
+	for name, want := range map[string]string{
+		"Content-Type":            "text/plain; charset=utf-8",
+		"X-Content-Type-Options":  "nosniff",
+		"Content-Security-Policy": "default-src 'none'; sandbox",
+		"Cache-Control":           "no-store",
+	} {
+		if got := resp.Header.Get(name); got != want {
+			t.Errorf("%s: got %q, want %q", name, got, want)
+		}
+	}
+}
