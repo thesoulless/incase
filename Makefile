@@ -12,6 +12,15 @@ test: fuzz
 fuzz:
 	go test -v -fuzz=Fuzz -fuzztime 90s ./...
 
+## Check dependencies: available updates, then known vulnerabilities
+.PHONY: deps
+deps:
+	@echo "Available updates:"
+	@go list -mod=readonly -m -u -f '{{if .Update}}  {{.Path}} {{.Version}} -> {{.Update.Version}}{{if .Indirect}} (indirect){{end}}{{end}}' \
+		$$(go list -deps -f '{{with .Module}}{{if not .Main}}{{.Path}}{{end}}{{end}}' ./... | sort -u)
+	@echo "Known vulnerabilities:"
+	@go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
 # --- Fly.io deployment ---
 
 .PHONY: fly-create fly-db fly-attach fly-deploy fly-up fly-down fly-status fly-logs
