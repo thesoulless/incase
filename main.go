@@ -275,24 +275,14 @@ func newRouter() http.Handler {
 
 		res, err := DecryptAES([]byte(pass), content)
 		if err != nil {
-			w.Header().Set("Content-Type", "application/json")
-			res := RespError{Error: err.Error()}
-			err = json.NewEncoder(w).Encode(res)
-			if err != nil {
-				slog.Error("failed to write the response on decryption failure", "error", err)
-			}
+			writeDecryptError(w, err)
 			return
 		}
 
 		err = incVisit(file)
 		if err != nil {
 			slog.Error("failed to incVisit", "error", err)
-			w.Header().Set("Content-Type", "application/json")
-			e := RespError{Error: err.Error()}
-			err = json.NewEncoder(w).Encode(e)
-			if err != nil {
-				slog.Error("failed to write the response on incVisit failure", "error", err)
-			}
+			writeError(w, http.StatusInternalServerError, "something went wrong")
 			return
 		}
 
@@ -320,12 +310,7 @@ func newRouter() http.Handler {
 
 		_, err = DecryptAES([]byte(pass), content)
 		if err != nil {
-			w.Header().Set("Content-Type", "application/json")
-			res := RespError{Error: err.Error()}
-			err = json.NewEncoder(w).Encode(res)
-			if err != nil {
-				slog.Error("failed to write the response on decryption failure", "error", err)
-			}
+			writeDecryptError(w, err)
 			return
 		}
 
@@ -349,6 +334,23 @@ func newRouter() http.Handler {
 	})
 
 	return mux
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(RespError{Error: msg}); err != nil {
+		slog.Error("failed to write the error response", "error", err)
+	}
+}
+
+func writeDecryptError(w http.ResponseWriter, err error) {
+	if errors.Is(err, ErrDecrypt) {
+		writeError(w, http.StatusForbidden, "wrong password")
+		return
+	}
+	slog.Error("failed to decrypt", "error", err)
+	writeError(w, http.StatusInternalServerError, "something went wrong")
 }
 
 func incVisit(file string) error {
