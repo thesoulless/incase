@@ -15,8 +15,6 @@ import (
 	"github.com/rs/xid"
 )
 
-const testPassword = "abcdefghijklmnopqrstuvwxyz012345"
-
 // newTestServer serves the app from its own throwaway schema in the database
 // at TEST_DATABASE_URL.
 func newTestServer(t *testing.T) *httptest.Server {
@@ -219,5 +217,19 @@ func TestCreateReportsFailure(t *testing.T) {
 	resp, body := post(t, srv.URL+"/", url.Values{"data": {"x"}, "password": {testPassword}})
 	if resp.StatusCode != http.StatusInternalServerError || strings.Contains(body, "href") {
 		t.Errorf("failed insert: status %d, body %q", resp.StatusCode, body)
+	}
+}
+
+func TestOldAndSwappedMessages(t *testing.T) {
+	srv := newTestServer(t)
+	db.MustExec("INSERT INTO files (id, content) VALUES ('legacy', $1)", legacyBlob(t, testPassword, nil, []byte("old message")))
+	if resp, body := post(t, srv.URL+"/legacy.txt", pass(testPassword)); resp.StatusCode != http.StatusOK || body != "old message" {
+		t.Errorf("legacy message: status %d, body %q", resp.StatusCode, body)
+	}
+
+	a, b := create(t, srv, "one"), create(t, srv, "two")
+	db.MustExec("UPDATE files SET content=(SELECT content FROM files WHERE id=$1) WHERE id=$2", b, a)
+	if resp, body := post(t, srv.URL+"/"+a+".txt", pass(testPassword)); resp.StatusCode != http.StatusForbidden {
+		t.Errorf("swapped message: status %d, body %q", resp.StatusCode, body)
 	}
 }

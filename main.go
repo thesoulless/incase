@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/rs/xid"
@@ -45,7 +46,11 @@ var (
 )
 
 const (
-	ext = ".inc"
+	minPasswordLength = 12
+
+	// cryptoTimeout covers waiting for a key derivation slot, and stays below
+	// the server's WriteTimeout so the client still gets an answer.
+	cryptoTimeout = 20 * time.Second
 )
 
 type RespError struct {
@@ -167,19 +172,22 @@ func newRouter() http.Handler {
 			http.Error(w, "data must not be empty", http.StatusBadRequest)
 			return
 		}
-		if len(password) != 32 {
-			http.Error(w, "password must be 32 char", http.StatusBadRequest)
+		if utf8.RuneCountInString(password) < minPasswordLength {
+			http.Error(w, fmt.Sprintf("password must be at least %d characters", minPasswordLength), http.StatusBadRequest)
 			return
 		}
 
-		encd, err := EncryptAES([]byte(password), []byte(data))
+		name := xid.New().String()
+
+		cryptoCtx, cancelCrypto := context.WithTimeout(r.Context(), cryptoTimeout)
+		defer cancelCrypto()
+
+		encd, err := Encrypt(cryptoCtx, password, name, []byte(data))
 		if err != nil {
 			slog.Error("failed to encrypt", "error", err)
 			http.Error(w, "something went wrong", http.StatusInternalServerError)
 			return
 		}
-
-		name := xid.New().String()
 
 		ctx, cancel := context.WithTimeout(context.TODO(), time.Second*5)
 		defer cancel()
@@ -253,7 +261,10 @@ func newRouter() http.Handler {
 			return
 		}
 
-		res, err := DecryptAES([]byte(pass), content)
+		cryptoCtx, cancelCrypto := context.WithTimeout(r.Context(), cryptoTimeout)
+		defer cancelCrypto()
+
+		res, err := Decrypt(cryptoCtx, pass, file, content)
 		if err != nil {
 			rejectPassword(r.Context(), w, file, err)
 			return
@@ -292,7 +303,10 @@ func newRouter() http.Handler {
 			return
 		}
 
-		_, err = DecryptAES([]byte(pass), content)
+		cryptoCtx, cancelCrypto := context.WithTimeout(r.Context(), cryptoTimeout)
+		defer cancelCrypto()
+
+		_, err = Decrypt(cryptoCtx, pass, file, content)
 		if err != nil {
 			rejectPassword(r.Context(), w, file, err)
 			return

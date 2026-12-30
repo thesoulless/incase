@@ -3,9 +3,8 @@ InCase save your secrets for a friend, so they can use in case
 it in case you went "missing".
 
 ## How it works
-It encodes your provided note with your given password using AES (Rijndael) and returns
-a targetURL. The key argument should be the AES key, either 16, 24, or 32 bytes to 
-select AES-128, AES-192, or AES-256.
+It encrypts your note with AES-256-GCM, using a key derived from your password
+(at least 12 characters) with Argon2id, and returns a targetURL.
 
 You share the URL and the password with your friend/family. If you came
 back and the targetURL was never called then you don't need to change your passwords.  
