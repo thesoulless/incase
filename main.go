@@ -5,7 +5,6 @@ import (
 	"crypto/tls"
 	"database/sql"
 	"embed"
-	"encoding/gob"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -32,20 +31,17 @@ var (
 	decPageTmpl                                            *template.Template
 	db                                                     *sqlx.DB
 
-	visitFile *os.File
-	visits    = make(map[string]int)
-
 	//go:embed templates/*
 	tmpl embed.FS
 
-	// id content openned created_at updated_at
 	schema = `CREATE TABLE IF NOT EXISTS files (
 		id			varchar(255) PRIMARY KEY,
 		content		bytea,
 		openned		integer DEFAULT 0,
 		created_at	timestamp with time zone,
 		updated_at	timestamp with time zone
-	);`
+	);
+	ALTER TABLE files ADD COLUMN IF NOT EXISTS failed_attempts integer NOT NULL DEFAULT 0;`
 )
 
 const (
@@ -83,17 +79,6 @@ func run() error {
 
 	db.MustExec(schema)
 
-	err = loadVisitCounts()
-	if err != nil {
-		return fmt.Errorf("failed to load openned: %w", err)
-	}
-
-	visitFile, err = os.OpenFile("counts.gob", os.O_RDWR|os.O_CREATE, 0o600)
-	if err != nil {
-		return fmt.Errorf("failed to open the visit file: %w", err)
-	}
-	defer visitFile.Close()
-
 	loadHTMLTemplates()
 
 	mux := newRouter()
@@ -126,31 +111,6 @@ func run() error {
 	srv.Shutdown(ctx)
 
 	return nil
-}
-
-func loadVisitCounts() error {
-	res := []struct {
-		ID      string
-		Openned int
-	}{}
-
-	err := db.Select(&res, "SELECT id, openned FROM files")
-	if err != nil {
-		return err
-	}
-
-	for _, v := range res {
-		visits[v.ID] = v.Openned
-	}
-
-	return nil
-}
-
-func saveCounts(v map[string]int) {
-	err := gob.NewEncoder(visitFile).Encode(v)
-	if err != nil {
-		slog.Error("gob.NewEncoder", "error", err)
-	}
 }
 
 func setupServer(mux http.Handler) (*http.Server, error) {
@@ -237,24 +197,41 @@ func newRouter() http.Handler {
 	})
 
 	mux.Get("/{file}.txt", func(w http.ResponseWriter, r *http.Request) {
-		// http://127.0.0.1:4430/ceid8micnjmqu3i77sf0.txt
-		// iflen([]byte(nc.Password))!=32{}
-		visitText := "This data has never been opened."
-		file := chi.URLParam(r, "file")
-		count := visits[file]
-		if count > 0 {
-			visitText = fmt.Sprintf("This data has been opened for %d time(s).", count)
+		var stats struct {
+			Openned        int
+			FailedAttempts int `db:"failed_attempts"`
+		}
+		err := db.GetContext(r.Context(), &stats, "SELECT openned, failed_attempts FROM files WHERE id=$1", chi.URLParam(r, "file"))
+		missing := errors.Is(err, sql.ErrNoRows)
+		if err != nil && !missing {
+			slog.Error("failed to read the open count", "error", err)
+			http.Error(w, "something went wrong", http.StatusInternalServerError)
+			return
 		}
 
-		data := struct {
-			Visit    string
-			BasePath string
-		}{
-			Visit:    visitText,
-			BasePath: r.RequestURI,
+		visitText := "This data has never been opened."
+		if stats.Openned > 0 {
+			visitText = fmt.Sprintf("This data has been opened for %d time(s).", stats.Openned)
 		}
-		decPageTmpl.Execute(w, data)
-		// w.Write(decPage)
+		failedText := ""
+		if stats.FailedAttempts > 0 {
+			failedText = fmt.Sprintf("There have been %d attempt(s) with a wrong password.", stats.FailedAttempts)
+		}
+
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		if missing {
+			w.WriteHeader(http.StatusNotFound)
+		}
+		err = decPageTmpl.Execute(w, struct {
+			Missing  bool
+			Visit    string
+			Failed   string
+			BasePath string
+		}{missing, visitText, failedText, r.URL.Path})
+		if err != nil {
+			slog.Error("failed to render the page", "error", err)
+		}
 	})
 
 	mux.Post("/{file}.txt", func(w http.ResponseWriter, r *http.Request) {
@@ -275,13 +252,14 @@ func newRouter() http.Handler {
 
 		res, err := DecryptAES([]byte(pass), content)
 		if err != nil {
-			writeDecryptError(w, err)
+			rejectPassword(r.Context(), w, file, err)
 			return
 		}
 
-		err = incVisit(file)
+		// Shown only once the open is on record, so the count never understates.
+		err = recordOpen(r.Context(), file)
 		if err != nil {
-			slog.Error("failed to incVisit", "error", err)
+			slog.Error("failed to record the open", "error", err)
 			writeError(w, http.StatusInternalServerError, "something went wrong")
 			return
 		}
@@ -310,7 +288,7 @@ func newRouter() http.Handler {
 
 		_, err = DecryptAES([]byte(pass), content)
 		if err != nil {
-			writeDecryptError(w, err)
+			rejectPassword(r.Context(), w, file, err)
 			return
 		}
 
@@ -325,8 +303,6 @@ func newRouter() http.Handler {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-
-		delete(visits, file)
 
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
@@ -344,29 +320,38 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 	}
 }
 
-func writeDecryptError(w http.ResponseWriter, err error) {
-	if errors.Is(err, ErrDecrypt) {
-		writeError(w, http.StatusForbidden, "wrong password")
+func rejectPassword(ctx context.Context, w http.ResponseWriter, file string, err error) {
+	if !errors.Is(err, ErrDecrypt) {
+		slog.Error("failed to decrypt", "error", err)
+		writeError(w, http.StatusInternalServerError, "something went wrong")
 		return
 	}
-	slog.Error("failed to decrypt", "error", err)
-	writeError(w, http.StatusInternalServerError, "something went wrong")
+
+	// WithoutCancel: hanging up early must not hide the attempt.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second*5)
+	defer cancel()
+	_, err = db.ExecContext(ctx, "UPDATE files SET failed_attempts=failed_attempts+1 WHERE id=$1", file)
+	if err != nil {
+		slog.Error("failed to record the failed attempt", "error", err)
+	}
+	writeError(w, http.StatusForbidden, "wrong password")
 }
 
-func incVisit(file string) error {
-	// inc db visits
-	ctx, cancel := context.WithTimeout(context.TODO(), time.Second*5)
+func recordOpen(ctx context.Context, file string) error {
+	ctx, cancel := context.WithTimeout(ctx, time.Second*5)
 	defer cancel()
 
-	_, err := db.NamedExecContext(ctx, `UPDATE files SET openned=openned+1 WHERE id=:id`, map[string]interface{}{
-		"id": file,
-	})
+	res, err := db.ExecContext(ctx, "UPDATE files SET openned=openned+1 WHERE id=$1", file)
 	if err != nil {
-		return fmt.Errorf("failed to increase the openned count: %w", err)
+		return err
 	}
-
-	visits[file] += 1
-
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return sql.ErrNoRows
+	}
 	return nil
 }
 

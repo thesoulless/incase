@@ -11,7 +11,11 @@
 <body>
 <div class="content-wrapper">
     <div class="content">
+        {{if .Missing}}
+        <div>There is no message at this link. It may have been deleted, so this page can't tell whether it was opened.</div>
+        {{else}}
         <div>{{.Visit}}</div>
+        {{with .Failed}}<div>{{.}}</div>{{end}}
         <form target="" method="post" class="pure-form-stacked">
             <fieldset>
             <label>Password:
@@ -21,6 +25,7 @@
             </fieldset>
             <a href="{{.BasePath}}/delete">Want to delete the data?</a>
         </form>
+        {{end}}
     </div>
 </div>
 </body>

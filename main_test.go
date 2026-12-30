@@ -8,6 +8,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/jmoiron/sqlx"
@@ -105,5 +106,75 @@ func TestWrongPasswordIsRejected(t *testing.T) {
 
 	if resp, body := post(t, link, pass(testPassword)); resp.StatusCode != http.StatusOK || body != "hello" {
 		t.Errorf("right password: status %d, body %q", resp.StatusCode, body)
+	}
+}
+
+func TestOpenCount(t *testing.T) {
+	srv := newTestServer(t)
+	other := httptest.NewServer(newRouter())
+	defer other.Close()
+	path := "/" + create(t, srv, "hello") + ".txt"
+
+	const never = "never been opened"
+	if _, body := get(t, srv.URL+path); !strings.Contains(body, never) || strings.Contains(body, "wrong password") {
+		t.Errorf("new message: %q", body)
+	}
+
+	var wg sync.WaitGroup
+	for range 20 {
+		wg.Go(func() {
+			resp, err := http.PostForm(srv.URL+path, pass(testPassword))
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			resp.Body.Close()
+		})
+	}
+	wg.Wait()
+	post(t, srv.URL+path, pass(strings.ToUpper(testPassword)))
+
+	for _, base := range []string{srv.URL, other.URL} {
+		_, body := get(t, base+path)
+		if !strings.Contains(body, "opened for 20 time(s)") || !strings.Contains(body, "1 attempt(s) with a wrong password") {
+			t.Errorf("after 20 opens and 1 wrong password: %q", body)
+		}
+	}
+
+	if resp, body := post(t, srv.URL+path+"/delete", pass(testPassword)); resp.StatusCode != http.StatusOK {
+		t.Fatalf("delete: status %d, body %q", resp.StatusCode, body)
+	}
+	for _, p := range []string{path, "/nosuchmessage.txt"} {
+		resp, body := get(t, srv.URL+p)
+		if resp.StatusCode != http.StatusNotFound || strings.Contains(body, never) || !strings.Contains(body, "no message at this link") {
+			t.Errorf("%s: status %d, body %q", p, resp.StatusCode, body)
+		}
+	}
+
+	db.MustExec("DROP TABLE files")
+	if resp, body := get(t, srv.URL+path); resp.StatusCode != http.StatusInternalServerError || strings.Contains(body, never) {
+		t.Errorf("database error: status %d, body %q", resp.StatusCode, body)
+	}
+}
+
+func TestOpenIsNotShownUnlessRecorded(t *testing.T) {
+	srv := newTestServer(t)
+	link := srv.URL + "/" + create(t, srv, "hello") + ".txt"
+	db.MustExec("ALTER TABLE files ADD CHECK (openned = 0)")
+
+	if resp, body := post(t, link, pass(testPassword)); resp.StatusCode != http.StatusInternalServerError || strings.Contains(body, "hello") {
+		t.Errorf("status %d, body %q", resp.StatusCode, body)
+	}
+}
+
+func TestSchemaUpgradesExistingTable(t *testing.T) {
+	srv := newTestServer(t)
+	path := "/" + create(t, srv, "hello") + ".txt"
+	db.MustExec("ALTER TABLE files DROP COLUMN failed_attempts")
+	db.MustExec(schema)
+	db.MustExec(schema)
+
+	if resp, body := get(t, srv.URL+path); resp.StatusCode != http.StatusOK {
+		t.Errorf("status %d, body %q", resp.StatusCode, body)
 	}
 }
