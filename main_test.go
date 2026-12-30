@@ -197,3 +197,27 @@ func TestMessageIsServedAsPlainText(t *testing.T) {
 		}
 	}
 }
+
+func TestCreateReportsFailure(t *testing.T) {
+	srv := newTestServer(t)
+
+	for name, body := range map[string]string{
+		"empty data":     "data=&password=" + testPassword,
+		"short password": "data=x&password=short",
+		"malformed data": "data=100%&password=" + testPassword,
+	} {
+		resp, err := http.Post(srv.URL+"/", "application/x-www-form-urlencoded", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out := readBody(t, resp); resp.StatusCode != http.StatusBadRequest || strings.Contains(out, "href") {
+			t.Errorf("%s: status %d, body %q", name, resp.StatusCode, out)
+		}
+	}
+
+	db.MustExec("DROP TABLE files")
+	resp, body := post(t, srv.URL+"/", url.Values{"data": {"x"}, "password": {testPassword}})
+	if resp.StatusCode != http.StatusInternalServerError || strings.Contains(body, "href") {
+		t.Errorf("failed insert: status %d, body %q", resp.StatusCode, body)
+	}
+}

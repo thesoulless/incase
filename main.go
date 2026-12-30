@@ -154,30 +154,28 @@ func newRouter() http.Handler {
 	})
 
 	mux.Post("/", func(w http.ResponseWriter, r *http.Request) {
-		type NewContent struct {
-			Data     string `json:"data"`
-			Password string `json:"password"`
-			Submit   string `json:"submit"`
+		// PostFormValue drops parse errors, which would store a cut-off message.
+		err := r.ParseMultipartForm(10 << 20)
+		if err != nil && !errors.Is(err, http.ErrNotMultipart) {
+			http.Error(w, "could not read the form", http.StatusBadRequest)
+			return
 		}
-		var nc NewContent
-		//err = json.NewDecoder(r.Body).Decode(&nc)
-		//if err != nil {
-		//	http.Error(w, err.Error(), http.StatusInternalServerError)
-		//	return
-		//}
-		nc.Data = r.PostFormValue("data")
-		nc.Password = r.PostFormValue("password")
-		nc.Submit = r.PostFormValue("submit")
+		data := r.PostFormValue("data")
+		password := r.PostFormValue("password")
 
-		// iflen([]byte(nc.Password))!=32{}
-		if len([]byte(nc.Password)) != 32 {
-			http.Error(w, "password must be 32 char", http.StatusInternalServerError)
+		if data == "" {
+			http.Error(w, "data must not be empty", http.StatusBadRequest)
+			return
+		}
+		if len(password) != 32 {
+			http.Error(w, "password must be 32 char", http.StatusBadRequest)
 			return
 		}
 
-		encd, err := EncryptAES([]byte(nc.Password), []byte(nc.Data))
+		encd, err := EncryptAES([]byte(password), []byte(data))
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			slog.Error("failed to encrypt", "error", err)
+			http.Error(w, "something went wrong", http.StatusInternalServerError)
 			return
 		}
 
@@ -186,10 +184,15 @@ func newRouter() http.Handler {
 		ctx, cancel := context.WithTimeout(context.TODO(), time.Second*5)
 		defer cancel()
 
-		db.NamedExecContext(ctx, `INSERT INTO files (id, content, created_at) VALUES (:id, :content, NOW())`, map[string]interface{}{
+		_, err = db.NamedExecContext(ctx, `INSERT INTO files (id, content, created_at) VALUES (:id, :content, NOW())`, map[string]interface{}{
 			"id":      name,
 			"content": encd,
 		})
+		if err != nil {
+			slog.Error("failed to store the message", "error", err)
+			http.Error(w, "the message was not saved, please try again", http.StatusInternalServerError)
+			return
+		}
 
 		link := fmt.Sprintf("%s/%s.txt", domain, name)
 		w.WriteHeader(http.StatusOK)
